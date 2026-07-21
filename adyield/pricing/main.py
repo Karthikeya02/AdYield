@@ -164,9 +164,14 @@ def quote_many(
     show_id: str | None = None,
     device_type: str | None = None,
     region: str | None = None,
-    limit: int = Query(default=50, ge=1, le=500),
+    limit: int = Query(default=50, ge=1, le=5000),
 ) -> list[Quote]:
-    """Batch quoting, used by Packaging to price a bundle in one round trip."""
+    """Batch quoting, so callers price many slots in one round trip.
+
+    Used by the Yield Optimizer's sweep, which would otherwise issue two
+    requests per slot. A production API would return a cursor rather than
+    letting the caller pick a large limit.
+    """
     slots = inventory.list_slots(
         show_id=show_id, device_type=device_type, region=region, limit=limit
     )

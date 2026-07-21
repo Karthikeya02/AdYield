@@ -37,7 +37,9 @@ def list_slots(
     content_category: str | None = None,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
-    limit: int | None = Query(default=None, ge=1, le=1000),
+    # Kept in step with Pricing's /pricing/quotes cap: that endpoint fans out to
+    # this one, so a lower cap here turns a large batch quote into a 500.
+    limit: int | None = Query(default=None, ge=1, le=5000),
 ) -> list[AdSlot]:
     return repo.list_slots(
         show_id=show_id,

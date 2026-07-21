@@ -97,6 +97,15 @@ class PricingClient:
     def segments(self) -> list[dict]:
         return _request("GET", f"{self.base}/pricing/segments")
 
+    def demand_all(self) -> list[dict]:
+        """Every segment's demand signal in one call."""
+        return _request("GET", f"{self.base}/pricing/demand/all")
+
+    def quotes(self, **params) -> list[dict]:
+        """Bulk quotes. Far cheaper than a quote call per slot on a sweep."""
+        clean = {k: v for k, v in params.items() if v not in (None, "", [])}
+        return _request("GET", f"{self.base}/pricing/quotes", params=clean)
+
 
 class PackagingClient:
     def __init__(self, base_url: str | None = None) -> None:

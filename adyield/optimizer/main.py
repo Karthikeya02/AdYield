@@ -51,8 +51,22 @@ def _open_slot_counts(slots: list[AdSlot]) -> dict[str, int]:
     return counts
 
 
-def evaluate(slot: AdSlot, open_slots: int) -> Allocation | None:
-    """Price the slot and run the policy. None if it cannot be priced."""
+def evaluate(
+    slot: AdSlot, open_slots: int, quote: Quote, impressions_per_hour: float
+) -> Allocation:
+    """Run the policy for one slot against prices the caller already fetched."""
+    return policy.optimize_slot(
+        slot,
+        guaranteed_cpm=quote.guaranteed_cpm,
+        programmatic_cpm=quote.programmatic_cpm,
+        segment_impressions_per_hour=impressions_per_hour,
+        hours_to_air=_hours_to_air(slot),
+        open_slots_in_segment=open_slots,
+    )
+
+
+def evaluate_one(slot: AdSlot, open_slots: int) -> Allocation | None:
+    """Fetch this slot's price and demand, then evaluate. None if unpriceable."""
     try:
         quote = Quote(**pricing.quote(slot.slot_id))
         demand = pricing.demand(slot.segment)
@@ -60,14 +74,7 @@ def evaluate(slot: AdSlot, open_slots: int) -> Allocation | None:
         log.warning("skipping %s, pricing unavailable: %s", slot.slot_id, exc)
         return None
 
-    return policy.optimize_slot(
-        slot,
-        guaranteed_cpm=quote.guaranteed_cpm,
-        programmatic_cpm=quote.programmatic_cpm,
-        segment_impressions_per_hour=demand.get("impressions_per_hour", 0.0),
-        hours_to_air=_hours_to_air(slot),
-        open_slots_in_segment=open_slots,
-    )
+    return evaluate(slot, open_slots, quote, demand.get("impressions_per_hour", 0.0))
 
 
 def apply(allocation: Allocation) -> bool:
@@ -119,10 +126,49 @@ def optimize_one(slot_id: str) -> Allocation | None:
     siblings = _open_slot_counts(
         [AdSlot(**raw) for raw in inventory.list_slots(show_id=slot.show_id)]
     )
-    allocation = evaluate(slot, siblings.get(slot.segment, 1))
+    allocation = evaluate_one(slot, siblings.get(slot.segment, 1))
     if allocation:
         apply(allocation)
     return allocation
+
+
+# Matches the cap on Pricing's /pricing/quotes endpoint. One show over a
+# 30-day schedule stays well inside this.
+QUOTE_PAGE_SIZE = 5000
+
+
+def _bulk_prices(slots: list[AdSlot]) -> tuple[dict[str, Quote], dict[str, float]]:
+    """Fetch every price and demand figure a sweep needs, in bulk.
+
+    Quoting slot-by-slot cost two HTTP round trips *per slot*, which put a
+    full-catalogue sweep into tens of seconds. Demand is per segment, so it is
+    one call regardless of catalogue size; quotes are paged by show.
+    """
+    velocity: dict[str, float] = {}
+    try:
+        for entry in pricing.demand_all():
+            velocity[entry["segment"]] = entry.get("impressions_per_hour", 0.0)
+    except Exception as exc:  # noqa: BLE001 - pricing may be restarting
+        log.warning("demand unavailable, treating as no demand signal: %s", exc)
+
+    quotes: dict[str, Quote] = {}
+    for show_id in sorted({slot.show_id for slot in slots}):
+        try:
+            page = pricing.quotes(show_id=show_id, limit=QUOTE_PAGE_SIZE)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("quotes unavailable for %s: %s", show_id, exc)
+            continue
+        if len(page) >= QUOTE_PAGE_SIZE:
+            # Silent truncation would leave slots permanently unoptimised.
+            log.warning(
+                "quote page for %s hit the %d cap; some slots went unpriced",
+                show_id,
+                QUOTE_PAGE_SIZE,
+            )
+        for raw in page:
+            quotes[raw["slot_id"]] = Quote(**raw)
+
+    return quotes, velocity
 
 
 def sweep() -> list[Allocation]:
@@ -134,14 +180,30 @@ def sweep() -> list[Allocation]:
         return []
 
     open_counts = _open_slot_counts(slots)
+    quotes, velocity = _bulk_prices(slots)
     allocations: list[Allocation] = []
+
+    if slots and not quotes:
+        # Degrading to a no-op is safe but must never be silent: without this
+        # the optimizer looks healthy while allocating nothing at all.
+        log.error(
+            "sweep priced none of %d slots; pricing is unreachable or rejecting "
+            "the batch request",
+            len(slots),
+        )
 
     for slot in slots:
         if _hours_to_air(slot) <= 0:
             continue  # already aired; nothing left to optimise
-        allocation = evaluate(slot, open_counts.get(slot.segment, 1))
-        if allocation is None:
-            continue
+        quote = quotes.get(slot.slot_id)
+        if quote is None:
+            continue  # unpriceable this pass; the next sweep will retry
+        allocation = evaluate(
+            slot,
+            open_counts.get(slot.segment, 1),
+            quote,
+            velocity.get(slot.segment, 0.0),
+        )
         apply(allocation)
         allocations.append(allocation)
 
