@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ruff_cache/
+.DS_Store
+.env
+
+# dashboard
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+
+# editor/agent tooling
+.claude/

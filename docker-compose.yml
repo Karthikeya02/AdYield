@@ -1,0 +1,178 @@
+name: adyield
+
+# Shared by every application container. Anchored so a change to the broker or
+# table prefix lands everywhere at once.
+x-service-env: &service-env
+  KAFKA_BOOTSTRAP: kafka:9092
+  DYNAMO_ENDPOINT: http://dynamodb:8000
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  TABLE_PREFIX: adyield
+  INVENTORY_URL: http://inventory:8000
+  PRICING_URL: http://pricing:8000
+  PACKAGING_URL: http://packaging:8000
+  BOOKING_URL: http://booking:8000
+  OPTIMIZER_URL: http://optimizer:8000
+  LOG_LEVEL: INFO
+
+x-app: &app
+  build: .
+  # Every service runs the same image with a different entrypoint. Naming it
+  # explicitly means Compose builds it once rather than per service.
+  image: adyield:local
+  environment: *service-env
+  restart: unless-stopped
+  depends_on:
+    kafka:
+      condition: service_healthy
+    dynamodb:
+      condition: service_started
+
+# python:slim carries no curl, so health is probed with the stdlib.
+x-healthcheck: &healthcheck
+  test:
+    [
+      "CMD",
+      "python",
+      "-c",
+      "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health',timeout=3).status==200 else 1)",
+    ]
+  interval: 10s
+  timeout: 5s
+  retries: 10
+  start_period: 20s
+
+services:
+  kafka:
+    # confluentinc/cp-kafka over apache/kafka: the latter's 3.9.0 image derives
+    # advertised.listeners from `listeners` (which must bind 0.0.0.0) during the
+    # KRaft format step, before KAFKA_ADVERTISED_LISTENERS is applied, and then
+    # rejects the 0.0.0.0 it just derived. The confluent image's config
+    # translation handles the internal/external split correctly.
+    image: confluentinc/cp-kafka:7.8.0
+    container_name: adyield-kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      # PLAINTEXT is how containers reach the broker; EXTERNAL is for tooling
+      # run from the host against localhost:29092.
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  dynamodb:
+    image: amazon/dynamodb-local:2.5.2
+    container_name: adyield-dynamodb
+    ports:
+      - "8000:8000"
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+
+  inventory:
+    <<: *app
+    container_name: adyield-inventory
+    command: uvicorn adyield.inventory.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8001:8000"
+    healthcheck: *healthcheck
+
+  pricing:
+    <<: *app
+    container_name: adyield-pricing
+    command: uvicorn adyield.pricing.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8002:8000"
+    healthcheck: *healthcheck
+
+  packaging:
+    <<: *app
+    container_name: adyield-packaging
+    command: uvicorn adyield.packaging.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8003:8000"
+    healthcheck: *healthcheck
+
+  booking:
+    <<: *app
+    container_name: adyield-booking
+    command: uvicorn adyield.booking.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8004:8000"
+    healthcheck: *healthcheck
+
+  optimizer:
+    <<: *app
+    container_name: adyield-optimizer
+    command: uvicorn adyield.optimizer.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8005:8000"
+    environment:
+      <<: *service-env
+      OPTIMIZER_INTERVAL_SECONDS: "30"
+    healthcheck: *healthcheck
+
+  # Backend-for-frontend: aggregates every service into one snapshot and
+  # streams it to the dashboard over a WebSocket.
+  gateway:
+    <<: *app
+    container_name: adyield-gateway
+    command: uvicorn adyield.gateway.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8006:8000"
+    healthcheck: *healthcheck
+
+  dashboard:
+    build:
+      context: ./dashboard
+      args:
+        # Resolved by the browser on the host, not inside the network.
+        VITE_GATEWAY_URL: http://localhost:8006
+    image: adyield-dashboard:local
+    container_name: adyield-dashboard
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+  # One-shot: creates the schedule and rate cards, then exits.
+  seed:
+    <<: *app
+    container_name: adyield-seed
+    restart: "no"
+    command: python -m adyield.demand.seed --days 14
+    depends_on:
+      inventory:
+        condition: service_healthy
+      pricing:
+        condition: service_healthy
+
+  demand:
+    <<: *app
+    container_name: adyield-demand
+    command: python -m adyield.demand.generator --rate 6
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      booking:
+        condition: service_healthy
+      packaging:
+        condition: service_healthy

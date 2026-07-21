@@ -1,0 +1,45 @@
+[project]
+name = "adyield"
+version = "0.1.0"
+description = "Ad inventory and yield management platform"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = [
+    # botocore still calls datetime.utcnow(); not ours to fix.
+    "ignore:datetime.datetime.utcnow:DeprecationWarning",
+]
+
+[tool.coverage.run]
+source = ["adyield"]
+omit = [
+    # Service entrypoints and the simulator are exercised by the integration
+    # smoke test, not by unit tests.
+    "adyield/*/main.py",
+    "adyield/demand/generator.py",
+    "adyield/demand/seed.py",
+    "adyield/demand/smoke.py",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "C4", "SIM"]
+ignore = [
+    # Broad excepts are deliberate at service boundaries: a peer being down
+    # must degrade the caller, not crash it. Each is logged and commented.
+    "BLE001",
+    # Targeting filters read as a list of independent guard clauses. Collapsing
+    # the last one into a negated boolean would make the set inconsistent.
+    "SIM103",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Test env must be set before adyield imports; conftest documents why.
+"tests/conftest.py" = ["E402"]
+# dict(...) + update(overrides) is the clearest way to write the test builders.
+"tests/*" = ["C408"]
